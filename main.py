@@ -1,0 +1,458 @@
+from __future__ import annotations
+
+import asyncio
+import csv
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import time
+import venv
+from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
+from pathlib import Path
+
+try:
+    from playwright.async_api import async_playwright, TimeoutError as PWTimeout
+except ModuleNotFoundError:
+    async_playwright = None
+
+    class PWTimeout(Exception):
+        pass
+
+try:
+    from google.oauth2.service_account import Credentials
+    from googleapiclient.discovery import build
+except ModuleNotFoundError:
+    Credentials = None
+    build = None
+
+AV_SELECTOR = "span.rankings-chart-tab__text-value-content"
+SCOPE_SELECTOR = "ul.tops-bar__subtext.tops-bar__subtext_bottom"
+TOP_SELECTOR = f"{SCOPE_SELECTOR} li .se-label-text-2"
+
+FAST_TIMEOUT_MS = 12000
+SLOW_TIMEOUT_MS = 25000
+DEFAULT_CONCURRENCY = 8
+
+PROJECT_DIR = Path(__file__).resolve().parent
+VENV_DIR = PROJECT_DIR / ".env"
+REQUIREMENTS_FILE = PROJECT_DIR / "requirements.txt"
+LINKS_FILE = PROJECT_DIR / "links.txt"
+OUTPUT_FILE = PROJECT_DIR / "results.csv"
+SHEET_URL = "https://docs.google.com/spreadsheets/d/1jfitx8u8n9i-ffiE9MvNLUMjPWA-Nb8ajdkMVHV5axw/edit?gid=337229713#gid=337229713"
+SHEET_COLUMN_INDEX = 19  # Column T (A=0)
+SHEET_TAB_NAME = "main"
+SHEET_OUTPUT_START_COLUMN = "P"
+SERVICE_ACCOUNT_FILE = PROJECT_DIR / "service_account.json"
+SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+
+def load_urls_from_file(path: Path) -> list[str]:
+    if not path.exists():
+        raise RuntimeError(f"Файл со ссылками не найден: {path}")
+
+    urls: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        item = line.strip()
+        if not item:
+            continue
+        if item.endswith(","):
+            item = item[:-1].rstrip()
+        if len(item) >= 2 and item[0] == item[-1] and item[0] in {"'", '"'}:
+            item = item[1:-1]
+        urls.append(item)
+    return urls
+
+
+def sheet_csv_export_url(sheet_url: str) -> str:
+    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", sheet_url)
+    if not m:
+        raise RuntimeError(f"Не удалось извлечь spreadsheet id из URL: {sheet_url}")
+
+    sheet_id = m.group(1)
+    parsed = urlparse(sheet_url)
+    qs = parse_qs(parsed.query)
+    gid = qs.get("gid", ["0"])[0]
+    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+
+
+def load_urls_from_google_sheet(sheet_url: str, column_index: int = SHEET_COLUMN_INDEX) -> list[str]:
+    export_url = sheet_csv_export_url(sheet_url)
+    try:
+        with urlopen(export_url, timeout=30) as resp:
+            body = resp.read().decode("utf-8-sig")
+    except Exception as e:
+        raise RuntimeError(f"Не удалось загрузить Google Sheet: {e}") from e
+
+    rows = list(csv.reader(body.splitlines()))
+    if not rows:
+        return []
+
+    urls: list[str] = []
+    for i, row in enumerate(rows):
+        item = row[column_index].strip() if len(row) > column_index else ""
+        if i == 0 and item.lower() in {"url", "link", "ссылка"}:
+            continue
+        urls.append(item)
+    return urls
+
+
+def load_urls_with_start_row_from_google_sheet(sheet_url: str, column_index: int = SHEET_COLUMN_INDEX) -> tuple[int, list[str]]:
+    export_url = sheet_csv_export_url(sheet_url)
+    try:
+        with urlopen(export_url, timeout=30) as resp:
+            body = resp.read().decode("utf-8-sig")
+    except Exception as e:
+        raise RuntimeError(f"Не удалось загрузить Google Sheet: {e}") from e
+
+    rows = list(csv.reader(body.splitlines()))
+    if not rows:
+        return 1, []
+
+    first_cell = rows[0][column_index].strip() if len(rows[0]) > column_index else ""
+    has_header = first_cell.lower() in {"url", "link", "ссылка"}
+    start_idx = 1 if has_header else 0
+    start_row = start_idx + 1
+
+    urls: list[str] = []
+    for row in rows[start_idx:]:
+        item = row[column_index].strip() if len(row) > column_index else ""
+        urls.append(item)
+
+    return start_row, urls
+
+
+def sheet_gid(sheet_url: str) -> str:
+    parsed = urlparse(sheet_url)
+    qs = parse_qs(parsed.query)
+    return qs.get("gid", ["0"])[0]
+
+
+def spreadsheet_id(sheet_url: str) -> str:
+    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", sheet_url)
+    if not m:
+        raise RuntimeError(f"Не удалось извлечь spreadsheet id из URL: {sheet_url}")
+    return m.group(1)
+
+
+def get_google_credentials():
+    if Credentials is None or build is None:
+        raise RuntimeError(
+            "Для записи в Google Sheet нужны зависимости google-api-python-client и google-auth. "
+            "Установите их в окружение."
+        )
+
+    sa_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if sa_json:
+        try:
+            info = json.loads(sa_json)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"GOOGLE_SERVICE_ACCOUNT_JSON невалидный JSON: {e}") from e
+        return Credentials.from_service_account_info(info, scopes=SHEETS_SCOPES)
+
+    sa_file = Path(os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", str(SERVICE_ACCOUNT_FILE)))
+    if not sa_file.exists():
+        raise RuntimeError(
+            "Не найден ключ сервисного аккаунта. "
+            "Укажите GOOGLE_SERVICE_ACCOUNT_FILE или GOOGLE_SERVICE_ACCOUNT_JSON."
+        )
+    return Credentials.from_service_account_file(str(sa_file), scopes=SHEETS_SCOPES)
+
+
+def write_results_to_google_sheet(sheet_url: str, start_row: int, results: list[dict]) -> None:
+    if not results:
+        return
+
+    values = [
+        [
+            row.get("AV") or "",
+            row.get("TOP-1") or "",
+            row.get("TOP-5") or "",
+            row.get("TOP-10") or "",
+        ]
+        for row in results
+    ]
+
+    end_row = start_row + len(values) - 1
+    target_range = f"{SHEET_TAB_NAME}!{SHEET_OUTPUT_START_COLUMN}{start_row}:S{end_row}"
+
+    creds = get_google_credentials()
+    service = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    service.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id(sheet_url),
+        range=target_range,
+        valueInputOption="USER_ENTERED",
+        body={"values": values},
+    ).execute()
+
+
+def _venv_python_path(venv_dir: Path) -> Path:
+    if platform.system() == "Windows":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def ensure_local_venv() -> None:
+    current_prefix = Path(sys.prefix).resolve()
+    target_prefix = VENV_DIR.resolve()
+    if current_prefix == target_prefix:
+        return
+
+    created_venv = False
+    if not VENV_DIR.exists():
+        print(f"[i] Создаю виртуальное окружение: {VENV_DIR}")
+        venv.create(VENV_DIR, with_pip=True)
+        created_venv = True
+
+    venv_python = _venv_python_path(VENV_DIR)
+    if not venv_python.exists():
+        raise RuntimeError(f"Не найден Python в окружении: {venv_python}")
+
+    if created_venv and REQUIREMENTS_FILE.exists():
+        print("[i] Устанавливаю зависимости из requirements.txt...")
+        subprocess.check_call([str(venv_python), "-m", "pip", "install", "-r", str(REQUIREMENTS_FILE)])
+        print("[i] Устанавливаю браузеры Playwright...")
+        subprocess.check_call([str(venv_python), "-m", "playwright", "install"])
+
+    env = os.environ.copy()
+    env["VIRTUAL_ENV"] = str(VENV_DIR)
+    scripts_dir = VENV_DIR / ("Scripts" if platform.system() == "Windows" else "bin")
+    env["PATH"] = f"{scripts_dir}{os.pathsep}{env.get('PATH', '')}"
+
+    print("[i] Перезапуск скрипта внутри .env...")
+    subprocess.check_call([str(venv_python), str(Path(__file__).resolve())], env=env)
+    raise SystemExit(0)
+
+
+def extract_number(text: str) -> str | None:
+    t = text.strip().replace("\u00a0", " ")
+    m = re.search(r"\d+(?:[.,]\d+)?", t)
+    return m.group(0) if m else None
+
+
+def normalize_text(text: str | None) -> str:
+    if text is None:
+        return ""
+    return re.sub(r"\s+", " ", text.replace("\u00a0", " ")).strip()
+
+
+def clean_urls(raw_urls: list[str]) -> tuple[list[tuple[int, str]], list[dict], int]:
+    jobs: list[tuple[int, str]] = []
+    prepared: list[dict] = []
+    skipped = 0
+
+    for idx, url in enumerate(raw_urls):
+        u = (url or "").strip()
+        if u.startswith(("http://", "https://")):
+            prepared.append({"url": u, "AV": None, "TOP-1": None, "TOP-5": None, "TOP-10": None})
+            jobs.append((idx, u))
+        else:
+            skipped += 1
+            marker = u if u else "-"
+            prepared.append({"url": marker, "AV": None, "TOP-1": None, "TOP-5": None, "TOP-10": None})
+
+    return jobs, prepared, skipped
+
+
+async def values_from_locator(loc) -> list[str]:
+    out: list[str] = []
+    count = await loc.count()
+    for i in range(count):
+        node = loc.nth(i)
+        txt = normalize_text(await node.inner_text())
+        if not txt:
+            txt = normalize_text(await node.text_content())
+        if not txt:
+            txt = normalize_text(await node.get_attribute("aria-label"))
+        if not txt:
+            txt = normalize_text(await node.get_attribute("title"))
+        if txt:
+            out.append(txt)
+    return out
+
+
+async def scoped_values_from_context(ctx) -> list[str]:
+    scopes = ctx.locator(SCOPE_SELECTOR)
+    scopes_count = await scopes.count()
+    for i in range(scopes_count):
+        scope = scopes.nth(i)
+        vals = await values_from_locator(scope.locator("li .se-label-text-2"))
+        if vals:
+            return vals
+    return []
+
+
+def coerce_value(text: str | None) -> str | None:
+    t = normalize_text(text)
+    if not t:
+        return None
+    return extract_number(t) or t
+
+
+async def parse_av(page, timeout_ms: int) -> str | None:
+    loc = page.locator(AV_SELECTOR)
+    await loc.first.wait_for(timeout=timeout_ms)
+    count = await loc.count()
+    for i in range(count):
+        val = extract_number(await loc.nth(i).inner_text())
+        if val is not None:
+            return val
+    return None
+
+
+async def parse_top_values(page, timeout_ms: int) -> tuple[str | None, str | None, str | None]:
+    try:
+        await page.wait_for_selector(TOP_SELECTOR, timeout=timeout_ms)
+    except PWTimeout:
+        pass
+
+    all_values: list[str] = []
+    all_values.extend(await scoped_values_from_context(page))
+    for fr in page.frames:
+        try:
+            frame_vals = await scoped_values_from_context(fr)
+            if frame_vals:
+                all_values.extend(frame_vals)
+        except Exception:
+            continue
+
+    top1 = coerce_value(all_values[1]) if len(all_values) > 1 else None
+    top5 = coerce_value(all_values[3]) if len(all_values) > 3 else None
+    top10 = coerce_value(all_values[4]) if len(all_values) > 4 else None
+    return top1, top5, top10
+
+
+async def parse_one(page, url: str, timeout_ms: int) -> tuple[str | None, str | None, str | None, str | None]:
+    await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+
+    try:
+        await page.wait_for_function("() => location.hash.includes('/detailed')", timeout=5000)
+    except PWTimeout:
+        pass
+
+    try:
+        await page.mouse.wheel(0, 1200)
+    except Exception:
+        pass
+
+    av = None
+    try:
+        av = await parse_av(page, timeout_ms)
+    except PWTimeout:
+        pass
+
+    top1, top5, top10 = await parse_top_values(page, timeout_ms)
+    return av, top1, top5, top10
+
+
+async def parse_one_with_retry(page, url: str) -> tuple[str | None, str | None, str | None, str | None]:
+    try:
+        return await parse_one(page, url, FAST_TIMEOUT_MS)
+    except PWTimeout:
+        try:
+            return await parse_one(page, url, SLOW_TIMEOUT_MS)
+        except PWTimeout:
+            print(f"[!] Таймаут страницы на {url}")
+            return None, None, None, None
+
+
+async def block_non_critical(route):
+    if route.request.resource_type in {"image", "font", "media"}:
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+async def worker(worker_id: int, browser, queue: asyncio.Queue, results: list[dict | None]) -> None:
+    context = await browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/122.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1365, "height": 900},
+    )
+    await context.route("**/*", block_non_critical)
+    page = await context.new_page()
+
+    try:
+        while True:
+            item = await queue.get()
+            if item is None:
+                queue.task_done()
+                break
+
+            idx, url = item
+            try:
+                av, top1, top5, top10 = await parse_one_with_retry(page, url)
+            except Exception as e:
+                print(f"[!] Ошибка на {url}: {e}")
+                av, top1, top5, top10 = None, None, None, None
+
+            print(url, "=>", av, top1, top5, top10)
+            results[idx] = {
+                "url": url,
+                "AV": av,
+                "TOP-1": top1,
+                "TOP-5": top5,
+                "TOP-10": top10,
+            }
+            queue.task_done()
+    finally:
+        await context.close()
+        print(f"[i] worker-{worker_id} завершен")
+
+
+async def main_async():
+    if async_playwright is None:
+        raise RuntimeError(
+            "Playwright не установлен в текущем окружении. "
+            "Запустите скрипт через .env или установите зависимости."
+        )
+
+    start_row, raw_urls = load_urls_with_start_row_from_google_sheet(SHEET_URL, SHEET_COLUMN_INDEX)
+    jobs, results, skipped = clean_urls(raw_urls)
+    total = len(raw_urls)
+    valid_total = len(jobs)
+
+    concurrency = max(1, min(valid_total, int(os.getenv("PARSER_CONCURRENCY", str(DEFAULT_CONCURRENCY))))) if valid_total else 1
+    print(f"[i] Источник ссылок: Google Sheet (gid={sheet_gid(SHEET_URL)}, колонка=T)")
+    print(f"[i] URL всего: {total} | валидных: {valid_total} | пропущено: {skipped}")
+    print(f"[i] Параллельность: {concurrency} | таймауты: {FAST_TIMEOUT_MS}/{SLOW_TIMEOUT_MS} мс")
+
+    start = time.perf_counter()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    if valid_total:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            workers = [
+                asyncio.create_task(worker(i + 1, browser, queue, results))
+                for i in range(concurrency)
+            ]
+
+            for idx, url in jobs:
+                await queue.put((idx, url))
+            for _ in workers:
+                await queue.put(None)
+
+            await queue.join()
+            await asyncio.gather(*workers)
+            await browser.close()
+
+    write_results_to_google_sheet(SHEET_URL, start_row, results)
+
+    elapsed = time.perf_counter() - start
+    print(f"Готово: записано в Google Sheet ({SHEET_TAB_NAME}!P:S) за {elapsed:.1f} сек")
+
+
+def main():
+    asyncio.run(main_async())
+
+
+if __name__ == "__main__":
+    ensure_local_venv()
+    main()
