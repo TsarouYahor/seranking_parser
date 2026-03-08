@@ -1,0 +1,38 @@
+name: Run Parser Daily
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 09:00 Asia/Tbilisi (Georgia) = 05:00 UTC
+    - cron: "0 5 * * *"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Create virtualenv
+        run: python -m venv .env
+
+      - name: Install dependencies
+        run: |
+          .env/bin/python -m pip install --upgrade pip
+          .env/bin/python -m pip install -r requirements.txt
+
+      - name: Install Playwright browser and Linux deps
+        run: .env/bin/python -m playwright install --with-deps chromium
+
+      - name: Run parser
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          PARSER_CONCURRENCY: "8"
+        run: .env/bin/python main.py
