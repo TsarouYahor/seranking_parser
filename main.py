@@ -40,31 +40,12 @@ DEFAULT_CONCURRENCY = 8
 PROJECT_DIR = Path(__file__).resolve().parent
 VENV_DIR = PROJECT_DIR / ".env"
 REQUIREMENTS_FILE = PROJECT_DIR / "requirements.txt"
-LINKS_FILE = PROJECT_DIR / "links.txt"
-OUTPUT_FILE = PROJECT_DIR / "results.csv"
 SHEET_URL = "https://docs.google.com/spreadsheets/d/1jfitx8u8n9i-ffiE9MvNLUMjPWA-Nb8ajdkMVHV5axw/edit?gid=337229713#gid=337229713"
 SHEET_COLUMN_INDEX = 19  # Column T (A=0)
 SHEET_TAB_NAME = "main"
 SHEET_OUTPUT_START_COLUMN = "P"
 SERVICE_ACCOUNT_FILE = PROJECT_DIR / "service_account.json"
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
-
-
-def load_urls_from_file(path: Path) -> list[str]:
-    if not path.exists():
-        raise RuntimeError(f"Файл со ссылками не найден: {path}")
-
-    urls: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        item = line.strip()
-        if not item:
-            continue
-        if item.endswith(","):
-            item = item[:-1].rstrip()
-        if len(item) >= 2 and item[0] == item[-1] and item[0] in {"'", '"'}:
-            item = item[1:-1]
-        urls.append(item)
-    return urls
 
 
 def sheet_csv_export_url(sheet_url: str) -> str:
