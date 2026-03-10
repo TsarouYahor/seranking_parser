@@ -37,6 +37,11 @@ name: Run Parser
 
 on:
   workflow_dispatch:
+    inputs:
+      sheet_urls:
+        description: "Одна или несколько ссылок Google Sheet"
+        required: false
+        type: string
   schedule:
     # Пример: каждый день в 06:00 UTC
     - cron: "0 6 * * *"
@@ -71,12 +76,15 @@ jobs:
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           PARSER_CONCURRENCY: "8"
+          SHEET_URLS: ${{ inputs.sheet_urls }}
         run: .env/bin/python main.py
 ```
 
 Почему так:
 - Мы запускаем `main.py` из `.env/bin/python`, чтобы ваш `ensure_local_venv()` не делал повторный перезапуск.
 - Браузер и Linux-зависимости Playwright ставятся явно.
+- В `sheet_urls` можно передать одну ссылку или несколько. Разделители: новая строка, запятая или `;`.
+- Если `sheet_urls` не передан, скрипт возьмет URL по умолчанию из `main.py`.
 
 ## 4) Проверка запуска
 - Ручной запуск: `Actions -> Run Parser -> Run workflow`.

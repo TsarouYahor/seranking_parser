@@ -19,10 +19,12 @@ Python-скрипт для парсинга метрик страниц чере
    - в CI: `GOOGLE_SERVICE_ACCOUNT_JSON` в GitHub Secrets
 5. Запуск:
    - `.env/bin/python main.py`
+   - несколько таблиц: `.env/bin/python main.py --sheet-url "https://docs.google.com/spreadsheets/d/.../edit?gid=1" --sheet-url "https://docs.google.com/spreadsheets/d/.../edit?gid=2"`
+   - через переменную окружения `SHEET_URLS` можно передать одну или несколько ссылок, разделенных переводом строки, `,` или `;`
 
 ## Безопасность
 - Никогда не коммитьте `service_account.json`.
-- Не храните приватные URL в `links.txt` в публичном репозитории.
+- Не храните приватные URL таблиц в публичном репозитории.
 
 ## Публикация в GitHub
 Если хотите загрузить только эту папку как отдельный репозиторий, удобнее сделать отдельный `git init` в ней и запушить в новый remote.

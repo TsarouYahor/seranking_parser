@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import csv
 import json
@@ -40,7 +41,9 @@ DEFAULT_CONCURRENCY = 8
 PROJECT_DIR = Path(__file__).resolve().parent
 VENV_DIR = PROJECT_DIR / ".env"
 REQUIREMENTS_FILE = PROJECT_DIR / "requirements.txt"
-SHEET_URL = "https://docs.google.com/spreadsheets/d/1jfitx8u8n9i-ffiE9MvNLUMjPWA-Nb8ajdkMVHV5axw/edit?gid=337229713#gid=337229713"
+DEFAULT_SHEET_URLS = (
+    "https://docs.google.com/spreadsheets/d/1jfitx8u8n9i-ffiE9MvNLUMjPWA-Nb8ajdkMVHV5axw/edit?gid=337229713#gid=337229713",
+)
 SHEET_COLUMN_INDEX = 19  # Column T (A=0)
 SHEET_TAB_NAME = "main"
 SHEET_OUTPUT_START_COLUMN = "P"
@@ -60,25 +63,47 @@ def sheet_csv_export_url(sheet_url: str) -> str:
     return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
 
 
-def load_urls_from_google_sheet(sheet_url: str, column_index: int = SHEET_COLUMN_INDEX) -> list[str]:
-    export_url = sheet_csv_export_url(sheet_url)
-    try:
-        with urlopen(export_url, timeout=30) as resp:
-            body = resp.read().decode("utf-8-sig")
-    except Exception as e:
-        raise RuntimeError(f"Не удалось загрузить Google Sheet: {e}") from e
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Парсер метрик с записью в Google Sheets.")
+    parser.add_argument(
+        "--sheet-url",
+        dest="sheet_urls",
+        action="append",
+        default=[],
+        help="URL Google Sheet. Можно передать несколько раз.",
+    )
+    return parser.parse_args()
 
-    rows = list(csv.reader(body.splitlines()))
-    if not rows:
-        return []
 
-    urls: list[str] = []
-    for i, row in enumerate(rows):
-        item = row[column_index].strip() if len(row) > column_index else ""
-        if i == 0 and item.lower() in {"url", "link", "ссылка"}:
-            continue
-        urls.append(item)
-    return urls
+def split_sheet_url_values(raw_value: str) -> list[str]:
+    chunks = re.split(r"[\n\r,;]+", raw_value)
+    return [item.strip() for item in chunks if item.strip()]
+
+
+def resolve_sheet_urls(cli_sheet_urls: list[str]) -> list[str]:
+    resolved: list[str] = []
+
+    for item in cli_sheet_urls:
+        resolved.extend(split_sheet_url_values(item))
+
+    env_sheet_urls = os.getenv("SHEET_URLS", "").strip()
+    if env_sheet_urls:
+        resolved.extend(split_sheet_url_values(env_sheet_urls))
+
+    env_sheet_url = os.getenv("SHEET_URL", "").strip()
+    if env_sheet_url:
+        resolved.append(env_sheet_url)
+
+    if not resolved:
+        resolved.extend(DEFAULT_SHEET_URLS)
+
+    unique_urls: list[str] = []
+    seen: set[str] = set()
+    for url in resolved:
+        if url not in seen:
+            seen.add(url)
+            unique_urls.append(url)
+    return unique_urls
 
 
 def load_urls_with_start_row_from_google_sheet(sheet_url: str, column_index: int = SHEET_COLUMN_INDEX) -> tuple[int, list[str]]:
@@ -204,7 +229,7 @@ def ensure_local_venv() -> None:
     env["PATH"] = f"{scripts_dir}{os.pathsep}{env.get('PATH', '')}"
 
     print("[i] Перезапуск скрипта внутри .env...")
-    subprocess.check_call([str(venv_python), str(Path(__file__).resolve())], env=env)
+    subprocess.check_call([str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]], env=env)
     raise SystemExit(0)
 
 
@@ -387,20 +412,14 @@ async def worker(worker_id: int, browser, queue: asyncio.Queue, results: list[di
         print(f"[i] worker-{worker_id} завершен")
 
 
-async def main_async():
-    if async_playwright is None:
-        raise RuntimeError(
-            "Playwright не установлен в текущем окружении. "
-            "Запустите скрипт через .env или установите зависимости."
-        )
-
-    start_row, raw_urls = load_urls_with_start_row_from_google_sheet(SHEET_URL, SHEET_COLUMN_INDEX)
+async def process_sheet(sheet_url: str, browser) -> None:
+    start_row, raw_urls = load_urls_with_start_row_from_google_sheet(sheet_url, SHEET_COLUMN_INDEX)
     jobs, results, skipped = clean_urls(raw_urls)
     total = len(raw_urls)
     valid_total = len(jobs)
 
     concurrency = max(1, min(valid_total, int(os.getenv("PARSER_CONCURRENCY", str(DEFAULT_CONCURRENCY))))) if valid_total else 1
-    print(f"[i] Источник ссылок: Google Sheet (gid={sheet_gid(SHEET_URL)}, колонка=T)")
+    print(f"[i] Источник ссылок: Google Sheet (gid={sheet_gid(sheet_url)}, колонка=T)")
     print(f"[i] URL всего: {total} | валидных: {valid_total} | пропущено: {skipped}")
     print(f"[i] Параллельность: {concurrency} | таймауты: {FAST_TIMEOUT_MS}/{SLOW_TIMEOUT_MS} мс")
 
@@ -408,30 +427,50 @@ async def main_async():
     queue: asyncio.Queue = asyncio.Queue()
 
     if valid_total:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            workers = [
-                asyncio.create_task(worker(i + 1, browser, queue, results))
-                for i in range(concurrency)
-            ]
+        workers = [
+            asyncio.create_task(worker(i + 1, browser, queue, results))
+            for i in range(concurrency)
+        ]
 
-            for idx, url in jobs:
-                await queue.put((idx, url))
-            for _ in workers:
-                await queue.put(None)
+        for idx, url in jobs:
+            await queue.put((idx, url))
+        for _ in workers:
+            await queue.put(None)
 
-            await queue.join()
-            await asyncio.gather(*workers)
-            await browser.close()
+        await queue.join()
+        await asyncio.gather(*workers)
 
-    write_results_to_google_sheet(SHEET_URL, start_row, results)
+    write_results_to_google_sheet(sheet_url, start_row, results)
 
     elapsed = time.perf_counter() - start
     print(f"Готово: записано в Google Sheet ({SHEET_TAB_NAME}!P:S) за {elapsed:.1f} сек")
 
 
+async def main_async(sheet_urls: list[str]):
+    if async_playwright is None:
+        raise RuntimeError(
+            "Playwright не установлен в текущем окружении. "
+            "Запустите скрипт через .env или установите зависимости."
+        )
+
+    print(f"[i] Документов в очереди: {len(sheet_urls)}")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            for index, sheet_url in enumerate(sheet_urls, start=1):
+                print(f"[i] Обработка документа {index}/{len(sheet_urls)}: {sheet_url}")
+                await process_sheet(sheet_url, browser)
+        finally:
+            await browser.close()
+
+
 def main():
-    asyncio.run(main_async())
+    args = parse_args()
+    sheet_urls = resolve_sheet_urls(args.sheet_urls)
+    if not sheet_urls:
+        raise RuntimeError("Не передан ни один URL Google Sheet.")
+    asyncio.run(main_async(sheet_urls))
 
 
 if __name__ == "__main__":

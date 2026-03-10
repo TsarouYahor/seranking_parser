@@ -2,6 +2,11 @@ name: Run Parser Daily
 
 on:
   workflow_dispatch:
+    inputs:
+      sheet_urls:
+        description: "Одна или несколько ссылок Google Sheet. Разделители: новая строка, запятая или ;"
+        required: false
+        type: string
   schedule:
     # 09:00 Asia/Tbilisi (Georgia) = 05:00 UTC
     - cron: "0 5 * * *"
@@ -35,4 +40,5 @@ jobs:
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           PARSER_CONCURRENCY: "4"
+          SHEET_URLS: ${{ inputs.sheet_urls || vars.SHEET_URLS }}
         run: .env/bin/python main.py
