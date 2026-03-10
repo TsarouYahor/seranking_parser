@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import csv
 import json
 import os
 import platform
@@ -12,7 +11,6 @@ import sys
 import time
 import venv
 from urllib.parse import parse_qs, urlparse
-from urllib.request import urlopen
 from pathlib import Path
 
 try:
@@ -45,22 +43,9 @@ DEFAULT_SHEET_URLS = (
     "https://docs.google.com/spreadsheets/d/1jfitx8u8n9i-ffiE9MvNLUMjPWA-Nb8ajdkMVHV5axw/edit?gid=337229713#gid=337229713",
 )
 SHEET_COLUMN_INDEX = 19  # Column T (A=0)
-SHEET_TAB_NAME = "main"
 SHEET_OUTPUT_START_COLUMN = "P"
 SERVICE_ACCOUNT_FILE = PROJECT_DIR / "service_account.json"
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
-
-
-def sheet_csv_export_url(sheet_url: str) -> str:
-    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", sheet_url)
-    if not m:
-        raise RuntimeError(f"Не удалось извлечь spreadsheet id из URL: {sheet_url}")
-
-    sheet_id = m.group(1)
-    parsed = urlparse(sheet_url)
-    qs = parse_qs(parsed.query)
-    gid = qs.get("gid", ["0"])[0]
-    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
 
 
 def parse_args() -> argparse.Namespace:
@@ -106,29 +91,75 @@ def resolve_sheet_urls(cli_sheet_urls: list[str]) -> list[str]:
     return unique_urls
 
 
-def load_urls_with_start_row_from_google_sheet(sheet_url: str, column_index: int = SHEET_COLUMN_INDEX) -> tuple[int, list[str]]:
-    export_url = sheet_csv_export_url(sheet_url)
+def a1_column_name(column_index: int) -> str:
+    if column_index < 0:
+        raise RuntimeError(f"Некорректный индекс колонки: {column_index}")
+
+    result = ""
+    current = column_index + 1
+    while current > 0:
+        current, remainder = divmod(current - 1, 26)
+        result = chr(ord("A") + remainder) + result
+    return result
+
+
+def quote_sheet_title(sheet_title: str) -> str:
+    escaped_title = sheet_title.replace("'", "''")
+    return f"'{escaped_title}'"
+
+
+def build_google_sheets_service():
+    creds = get_google_credentials()
+    return build("sheets", "v4", credentials=creds, cache_discovery=False)
+
+
+def resolve_sheet_title(service, sheet_url: str) -> str:
+    gid = int(sheet_gid(sheet_url))
     try:
-        with urlopen(export_url, timeout=30) as resp:
-            body = resp.read().decode("utf-8-sig")
+        metadata = service.spreadsheets().get(spreadsheetId=spreadsheet_id(sheet_url)).execute()
+    except Exception as e:
+        raise RuntimeError(f"Не удалось получить метаданные Google Sheet: {e}") from e
+
+    for sheet in metadata.get("sheets", []):
+        props = sheet.get("properties", {})
+        if props.get("sheetId") == gid:
+            title = props.get("title")
+            if title:
+                return title
+
+    raise RuntimeError(f"Не найдена вкладка с gid={gid} в документе: {sheet_url}")
+
+
+def load_urls_with_start_row_from_google_sheet(sheet_url: str, column_index: int = SHEET_COLUMN_INDEX) -> tuple[str, int, list[str]]:
+    service = build_google_sheets_service()
+    sheet_title = resolve_sheet_title(service, sheet_url)
+    column_name = a1_column_name(column_index)
+    range_name = f"{quote_sheet_title(sheet_title)}!{column_name}:{column_name}"
+
+    try:
+        response = service.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id(sheet_url),
+            range=range_name,
+            majorDimension="ROWS",
+        ).execute()
     except Exception as e:
         raise RuntimeError(f"Не удалось загрузить Google Sheet: {e}") from e
 
-    rows = list(csv.reader(body.splitlines()))
+    rows = response.get("values", [])
     if not rows:
-        return 1, []
+        return sheet_title, 1, []
 
-    first_cell = rows[0][column_index].strip() if len(rows[0]) > column_index else ""
+    first_cell = rows[0][0].strip() if rows[0] else ""
     has_header = first_cell.lower() in {"url", "link", "ссылка"}
     start_idx = 1 if has_header else 0
     start_row = start_idx + 1
 
     urls: list[str] = []
     for row in rows[start_idx:]:
-        item = row[column_index].strip() if len(row) > column_index else ""
+        item = row[0].strip() if row else ""
         urls.append(item)
 
-    return start_row, urls
+    return sheet_title, start_row, urls
 
 
 def sheet_gid(sheet_url: str) -> str:
@@ -168,7 +199,7 @@ def get_google_credentials():
     return Credentials.from_service_account_file(str(sa_file), scopes=SHEETS_SCOPES)
 
 
-def write_results_to_google_sheet(sheet_url: str, start_row: int, results: list[dict]) -> None:
+def write_results_to_google_sheet(sheet_url: str, sheet_title: str, start_row: int, results: list[dict]) -> None:
     if not results:
         return
 
@@ -183,10 +214,9 @@ def write_results_to_google_sheet(sheet_url: str, start_row: int, results: list[
     ]
 
     end_row = start_row + len(values) - 1
-    target_range = f"{SHEET_TAB_NAME}!{SHEET_OUTPUT_START_COLUMN}{start_row}:S{end_row}"
+    target_range = f"{quote_sheet_title(sheet_title)}!{SHEET_OUTPUT_START_COLUMN}{start_row}:S{end_row}"
 
-    creds = get_google_credentials()
-    service = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    service = build_google_sheets_service()
     service.spreadsheets().values().update(
         spreadsheetId=spreadsheet_id(sheet_url),
         range=target_range,
@@ -361,7 +391,6 @@ async def parse_one_with_retry(page, url: str) -> tuple[str | None, str | None, 
         try:
             return await parse_one(page, url, SLOW_TIMEOUT_MS)
         except PWTimeout:
-            print(f"[!] Таймаут страницы на {url}")
             return None, None, None, None
 
 
@@ -372,7 +401,7 @@ async def block_non_critical(route):
         await route.continue_()
 
 
-async def worker(worker_id: int, browser, queue: asyncio.Queue, results: list[dict | None]) -> None:
+async def worker(browser, queue: asyncio.Queue, results: list[dict | None], stats: dict[str, int]) -> None:
     context = await browser.new_context(
         user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -394,11 +423,13 @@ async def worker(worker_id: int, browser, queue: asyncio.Queue, results: list[di
             idx, url = item
             try:
                 av, top1, top5, top10 = await parse_one_with_retry(page, url)
-            except Exception as e:
-                print(f"[!] Ошибка на {url}: {e}")
+            except Exception:
                 av, top1, top5, top10 = None, None, None, None
+                stats["errors"] += 1
 
-            print(url, "=>", av, top1, top5, top10)
+            if av is None and top1 is None and top5 is None and top10 is None:
+                stats["empty_results"] += 1
+
             results[idx] = {
                 "url": url,
                 "AV": av,
@@ -409,26 +440,24 @@ async def worker(worker_id: int, browser, queue: asyncio.Queue, results: list[di
             queue.task_done()
     finally:
         await context.close()
-        print(f"[i] worker-{worker_id} завершен")
 
 
 async def process_sheet(sheet_url: str, browser) -> None:
-    start_row, raw_urls = load_urls_with_start_row_from_google_sheet(sheet_url, SHEET_COLUMN_INDEX)
+    sheet_title, start_row, raw_urls = load_urls_with_start_row_from_google_sheet(sheet_url, SHEET_COLUMN_INDEX)
     jobs, results, skipped = clean_urls(raw_urls)
     total = len(raw_urls)
     valid_total = len(jobs)
 
     concurrency = max(1, min(valid_total, int(os.getenv("PARSER_CONCURRENCY", str(DEFAULT_CONCURRENCY))))) if valid_total else 1
-    print(f"[i] Источник ссылок: Google Sheet (gid={sheet_gid(sheet_url)}, колонка=T)")
-    print(f"[i] URL всего: {total} | валидных: {valid_total} | пропущено: {skipped}")
-    print(f"[i] Параллельность: {concurrency} | таймауты: {FAST_TIMEOUT_MS}/{SLOW_TIMEOUT_MS} мс")
+    print(f"[i] Документ: gid={sheet_gid(sheet_url)} | вкладка={sheet_title} | URL всего={total} | валидных={valid_total} | пропущено={skipped}")
 
     start = time.perf_counter()
     queue: asyncio.Queue = asyncio.Queue()
+    stats = {"errors": 0, "empty_results": 0}
 
     if valid_total:
         workers = [
-            asyncio.create_task(worker(i + 1, browser, queue, results))
+            asyncio.create_task(worker(browser, queue, results, stats))
             for i in range(concurrency)
         ]
 
@@ -440,10 +469,13 @@ async def process_sheet(sheet_url: str, browser) -> None:
         await queue.join()
         await asyncio.gather(*workers)
 
-    write_results_to_google_sheet(sheet_url, start_row, results)
+    write_results_to_google_sheet(sheet_url, sheet_title, start_row, results)
 
     elapsed = time.perf_counter() - start
-    print(f"Готово: записано в Google Sheet ({SHEET_TAB_NAME}!P:S) за {elapsed:.1f} сек")
+    print(
+        f"[i] Готово: {sheet_title} | записано строк={len(results)} | "
+        f"пустых результатов={stats['empty_results']} | ошибок={stats['errors']} | {elapsed:.1f} сек"
+    )
 
 
 async def main_async(sheet_urls: list[str]):
@@ -459,7 +491,7 @@ async def main_async(sheet_urls: list[str]):
         browser = await p.chromium.launch(headless=True)
         try:
             for index, sheet_url in enumerate(sheet_urls, start=1):
-                print(f"[i] Обработка документа {index}/{len(sheet_urls)}: {sheet_url}")
+                print(f"[i] Обработка документа {index}/{len(sheet_urls)}")
                 await process_sheet(sheet_url, browser)
         finally:
             await browser.close()
