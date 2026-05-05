@@ -44,6 +44,8 @@ DEFAULT_SHEET_URLS = (
 )
 SHEET_COLUMN_INDEX = 19  # Column T (A=0)
 SHEET_OUTPUT_START_COLUMN = "P"
+SHEET_OUTPUT_END_COLUMN = "S"
+SHEET_OUTPUT_HEADERS = ("AVG", "TOP-1", "TOP-5", "TOP-10")
 SERVICE_ACCOUNT_FILE = PROJECT_DIR / "service_account.json"
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -108,6 +110,10 @@ def quote_sheet_title(sheet_title: str) -> str:
     return f"'{escaped_title}'"
 
 
+def is_url(value: str) -> bool:
+    return value.startswith(("http://", "https://"))
+
+
 def build_google_sheets_service():
     creds = get_google_credentials()
     return build("sheets", "v4", credentials=creds, cache_discovery=False)
@@ -150,7 +156,7 @@ def load_urls_with_start_row_from_google_sheet(sheet_url: str, column_index: int
         return sheet_title, 1, []
 
     first_cell = rows[0][0].strip() if rows[0] else ""
-    has_header = first_cell.lower() in {"url", "link", "ссылка"}
+    has_header = not is_url(first_cell)
     start_idx = 1 if has_header else 0
     start_row = start_idx + 1
 
@@ -205,7 +211,7 @@ def write_results_to_google_sheet(sheet_url: str, sheet_title: str, start_row: i
 
     values = [
         [
-            row.get("AV") or "",
+            row.get("AVG") or "",
             row.get("TOP-1") or "",
             row.get("TOP-5") or "",
             row.get("TOP-10") or "",
@@ -214,14 +220,21 @@ def write_results_to_google_sheet(sheet_url: str, sheet_title: str, start_row: i
     ]
 
     end_row = start_row + len(values) - 1
-    target_range = f"{quote_sheet_title(sheet_title)}!{SHEET_OUTPUT_START_COLUMN}{start_row}:S{end_row}"
+    quoted_title = quote_sheet_title(sheet_title)
+    header_row = max(1, start_row - 1)
+    header_range = f"{quoted_title}!{SHEET_OUTPUT_START_COLUMN}{header_row}:{SHEET_OUTPUT_END_COLUMN}{header_row}"
+    target_range = f"{quoted_title}!{SHEET_OUTPUT_START_COLUMN}{start_row}:{SHEET_OUTPUT_END_COLUMN}{end_row}"
 
     service = build_google_sheets_service()
-    service.spreadsheets().values().update(
+    service.spreadsheets().values().batchUpdate(
         spreadsheetId=spreadsheet_id(sheet_url),
-        range=target_range,
-        valueInputOption="USER_ENTERED",
-        body={"values": values},
+        body={
+            "valueInputOption": "USER_ENTERED",
+            "data": [
+                {"range": header_range, "values": [list(SHEET_OUTPUT_HEADERS)]},
+                {"range": target_range, "values": values},
+            ],
+        },
     ).execute()
 
 
@@ -282,13 +295,13 @@ def clean_urls(raw_urls: list[str]) -> tuple[list[tuple[int, str]], list[dict], 
 
     for idx, url in enumerate(raw_urls):
         u = (url or "").strip()
-        if u.startswith(("http://", "https://")):
-            prepared.append({"url": u, "AV": None, "TOP-1": None, "TOP-5": None, "TOP-10": None})
+        if is_url(u):
+            prepared.append({"url": u, "AVG": None, "TOP-1": None, "TOP-5": None, "TOP-10": None})
             jobs.append((idx, u))
         else:
             skipped += 1
             marker = u if u else "-"
-            prepared.append({"url": marker, "AV": None, "TOP-1": None, "TOP-5": None, "TOP-10": None})
+            prepared.append({"url": marker, "AVG": None, "TOP-1": None, "TOP-5": None, "TOP-10": None})
 
     return jobs, prepared, skipped
 
@@ -432,7 +445,7 @@ async def worker(browser, queue: asyncio.Queue, results: list[dict | None], stat
 
             results[idx] = {
                 "url": url,
-                "AV": av,
+                "AVG": av,
                 "TOP-1": top1,
                 "TOP-5": top5,
                 "TOP-10": top10,
